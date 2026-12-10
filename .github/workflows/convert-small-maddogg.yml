@@ -31,13 +31,17 @@ on:
         description: Tag of the release that receives the files
         default: small-quran-maddogg-v1
         required: true
+      runner:
+        description: macOS runner image (the job stayed queued on macos-15 on 10/12/2026)
+        default: macos-14
+        required: true
 
 permissions:
   contents: write
 
 jobs:
   convert:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 90
     env:
       NAME: ggml-whisper-small-quran-maddogg
