@@ -32,8 +32,8 @@ on:
         default: small-quran-maddogg-v1
         required: true
       runner:
-        description: macOS runner image (the job stayed queued on macos-15 on 10/12/2026)
-        default: macos-14
+        description: macOS runner image
+        default: macos-15
         required: true
 
 permissions:
