@@ -1,0 +1,137 @@
+# Converts MaddoggProduction/whisper-small-quran-lora-dataset-mix (model card: Apache-2.0; base openai/whisper-small)
+# for whisper.cpp: the whole model to ggml, compressed to q8_0, and its encoder to Core ML, on a macOS runner.
+# For Dakirni's « mode mesure » trial only (owner, 10/12/2026). Runs only by hand (Actions > Convert small model >
+# Run workflow): never on a push or a pull request.
+name: Convert small model
+
+on:
+  workflow_dispatch:
+    inputs:
+      hf_revision:
+        description: Revision of MaddoggProduction/whisper-small-quran-lora-dataset-mix
+        default: 0ef5dcb33868facf7de531000174fe893d59f2dd
+        required: true
+      safetensors_sha256:
+        description: Expected SHA-256 of model.safetensors at that revision (Hugging Face LFS)
+        default: 50f39c398a1b7f507baafe75b01ad240fa06d305017bdab7cee44f3c526d868f
+        required: true
+      coreml_ref:
+        description: Tag of ggml-org/whisper.cpp for the Core ML conversion (the one of encoder-base-ar-quran-v1)
+        default: v1.7.6
+        required: true
+      ggml_ref:
+        description: Commit of ggml-org/whisper.cpp for the ggml conversion and the quantization
+        default: 96ec4d9823e9d0211944172da35f9f29134af990
+        required: true
+      openai_whisper_ref:
+        description: Commit of openai/whisper (mel filters only)
+        default: 86098128c0b4f24f0e2aa2994de830614b474227
+        required: true
+      release_tag:
+        description: Tag of the release that receives the files
+        default: small-quran-maddogg-v1
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  convert:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      NAME: ggml-whisper-small-quran-maddogg
+      HF_REPO: MaddoggProduction/whisper-small-quran-lora-dataset-mix
+    steps:
+      - name: Sources
+        run: |
+          git clone --depth 1 --branch "${{ inputs.coreml_ref }}" https://github.com/ggml-org/whisper.cpp.git whisper-coreml
+          git clone https://github.com/ggml-org/whisper.cpp.git whisper-ggml
+          git -C whisper-ggml checkout "${{ inputs.ggml_ref }}"
+          git clone https://github.com/openai/whisper.git openai-whisper
+          git -C openai-whisper checkout "${{ inputs.openai_whisper_ref }}"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r whisper-coreml/models/requirements-coreml.txt
+          pip install "transformers<5" huggingface_hub safetensors
+
+      - name: Model at the pinned revision, checked
+        run: |
+          huggingface-cli download "$HF_REPO" --revision "${{ inputs.hf_revision }}" --local-dir hf-model
+          echo "${{ inputs.safetensors_sha256 }}  hf-model/model.safetensors" | shasum -a 256 -c -
+
+      - name: vocab.json and added_tokens.json from tokenizer.json (the repository ships tokenizer.json only)
+        run: |
+          python - <<'PY'
+          import json
+          tok = json.load(open('hf-model/tokenizer.json', encoding='utf8'))
+          vocab = tok['model']['vocab']
+          added = {t['content']: t['id'] for t in tok['added_tokens'] if t['id'] not in vocab.values()}
+          assert sorted(vocab.values()) == list(range(len(vocab)))
+          json.dump(vocab, open('hf-model/vocab.json', 'w', encoding='utf8'), ensure_ascii=False)
+          json.dump(added, open('hf-model/added_tokens.json', 'w', encoding='utf8'), ensure_ascii=False)
+          print('vocab', len(vocab), 'added', len(added))
+          PY
+
+      - name: ggml (f16), then q8_0
+        run: |
+          mkdir ggml-out
+          python whisper-ggml/models/convert-h5-to-ggml.py hf-model openai-whisper ggml-out
+          cmake -S whisper-ggml -B whisper-ggml/build -DCMAKE_BUILD_TYPE=Release -DWHISPER_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF
+          cmake --build whisper-ggml/build --config Release --target whisper-quantize -j 4
+          whisper-ggml/build/bin/whisper-quantize ggml-out/ggml-model.bin "$NAME-q8_0.bin" q8_0
+
+      - name: Core ML encoder (encoder only), compiled
+        working-directory: whisper-coreml
+        run: |
+          ./models/generate-coreml-model.sh -h5 small ../hf-model
+          test -d models/ggml-small-encoder.mlmodelc
+          mv models/ggml-small-encoder.mlmodelc "../$NAME-encoder.mlmodelc"
+
+      - name: Files, sizes and SHA-256
+        run: |
+          {
+            echo "$(shasum -a 256 "$NAME-q8_0.bin" | cut -d' ' -f1)  $(stat -f%z "$NAME-q8_0.bin")  $NAME-q8_0.bin"
+            cd "$NAME-encoder.mlmodelc"
+            find . -type f | sort | while read f; do
+              echo "$(shasum -a 256 "$f" | cut -d' ' -f1)  $(stat -f%z "$f")  encoder/${f#./}"
+            done
+          } | tee SHA256SUMS.txt
+
+      - name: Flat copies for the release (a release holds no folders)
+        run: |
+          mkdir release
+          cp "$NAME-q8_0.bin" release/
+          cd "$NAME-encoder.mlmodelc"
+          find . -type f | while read f; do cp "$f" "../release/encoder~$(echo "${f#./}" | tr '/' '~')"; done
+          cd ..
+          cp SHA256SUMS.txt release/
+          cat > release/NOTICE.txt <<'NOTICE'
+          Converted from MaddoggProduction/whisper-small-quran-lora-dataset-mix, revision 0ef5dcb33868facf7de531000174fe893d59f2dd
+          (model card metadata: Apache License 2.0, https://www.apache.org/licenses/LICENSE-2.0; no LICENSE file in that repository),
+          itself fine-tuned (LoRA, merged) from openai/whisper-small (Apache License 2.0; OpenAI Whisper, MIT License).
+          Training data named by the model card: tarteel-ai/everyayah (CC BY 4.0 for the dataset; recordings from everyayah.com,
+          rights of the recordings not documented) and MohamedRashad/Quran-Recitations (no licence; audio from AlQuran Cloud).
+          Rights of the training data: to be checked with the author. Kept for a measurement trial in the Dakirni app only.
+          Modified by this repository's workflow: converted to ggml for whisper.cpp and compressed (q8_0); encoder only converted
+          to Core ML. The files of the .mlmodelc folder are published as "encoder~<path>", with "~" for "/".
+          NOTICE
+          ls -l release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            ${{ env.NAME }}-encoder.mlmodelc
+            SHA256SUMS.txt
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ inputs.release_tag }}" release/* --repo "${{ github.repository }}" --title "${{ inputs.release_tag }}" --notes-file release/NOTICE.txt
